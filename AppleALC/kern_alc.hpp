@@ -64,6 +64,32 @@ public:
 
 private:
 	/**
+	 *  alc-pin-mirror: { source pin, target pin, target connection index } entries.
+	 *  Pin widget control and power state verbs sent to the source pin are repeated on the target pin,
+	 *  so a speaker pin that AppleHDA does not drive follows one that it does (e.g. woofers following tweeters).
+	 */
+	static constexpr size_t MaxMirrors {4};
+	uint8_t pinMirror[MaxMirrors][3] {};
+	size_t pinMirrorCount {0};
+
+	/**
+	 *  alc-dac-mirror: { source DAC, target DAC } entries.
+	 *  Stream/channel, stream format, amp and power verbs sent to the source DAC are repeated on the
+	 *  target DAC, so the target converter plays the same stream at the same volume.
+	 */
+	uint8_t dacMirror[MaxMirrors][2] {};
+	size_t dacMirrorCount {0};
+
+	/**
+	 *  Load alc-pin-mirror and alc-dac-mirror from the HDA device
+	 *
+	 *  @param hdaService HDA device
+	 *
+	 *  @return true if any mirror entry was loaded
+	 */
+	bool loadMirrors(IORegistryEntry *hdaService);
+
+	/**
 	 *	The only allowed instance of this class
 	 */
 	static AlcEnabler* callbackAlc;
@@ -115,12 +141,36 @@ private:
 	 *  Hooked AppleHDAController start
 	 */
 	static bool AppleHDAController_start(IOService* service, IOService* provider);
+
+	/**
+	 *  AppleHDAController executeCodecCommand symbol, through which every codec command is sent
+	 */
+	static constexpr const char *symAppleHDAController_executeCodecCommand = "__ZN18AppleHDAController19executeCodecCommandEP16IOHDACodecDevicejPj";
+
+	/**
+	 *  Hooked AppleHDAController executeCodecCommand, implements alc-pin-mirror and alc-dac-mirror
+	 *
+	 *  @param controller AppleHDAController instance
+	 *  @param hdaCodecDevice IOHDACodecDevice the command is for
+	 *  @param command Raw HDA command: [31:28] codec, [26:20] node, [19:8] 12-bit verb + [7:0] payload,
+	 *                 or [19:16] 4-bit verb + [15:0] payload
+	 *  @param response Pointer to write the codec response to
+	 *
+	 *  @return kIOReturnSuccess on successful execution
+	 */
+	static IOReturn AppleHDAController_executeCodecCommand(void *controller, void *hdaCodecDevice, uint32_t command, uint32_t *response);
 		
 	/**
 	 *  Trampolines for original method invocations
 	 */
 	mach_vm_address_t orgGfxProbe {0};
 	mach_vm_address_t orgAppleHDAController_start {0};
+	mach_vm_address_t orgAppleHDAController_executeCodecCommand {0};
+
+	/**
+	 *  Install the AppleHDAController executeCodecCommand hook (alc-pin-mirror/alc-dac-mirror present)
+	 */
+	bool hookCodecCommands {false};
 
 	/**
 	 *  @enum IOAudioDevicePowerState
@@ -410,7 +460,8 @@ private:
 			CallbacksWantRouting = 4,
 			PatchHDAFamily = 8,
 			PatchHDAController = 16,
-			PatchHDAPlatformDriver = 32
+			PatchHDAPlatformDriver = 32,
+			PatchHDACodecCommands = 64
 		};
 	};
 	int progressState {ProcessingState::NotReady};

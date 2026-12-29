@@ -252,6 +252,10 @@ void AlcEnabler::updateProperties() {
 			}
 		}
 
+		// Pin and DAC mirroring hook AppleHDAController::executeCodecCommand, which all codec commands pass through.
+		if (devInfo->audioBuiltinAnalog && loadMirrors(devInfo->audioBuiltinAnalog))
+			hookCodecCommands = true;
+
 		DeviceInfo::deleter(devInfo);
 	}
 }
@@ -392,6 +396,85 @@ IOReturn AlcEnabler::IOHDACodecDevice_executeVerb(void *hdaCodecDevice, uint16_t
 		DBGLOG("alc", "IOHDACodecDevice::executeVerb with parameters nid = 0x%02X, verb = 0x%X, param = 0x%04X", nid, verb, param);
 	}
 	return FunctionCast(IOHDACodecDevice_executeVerb, callbackAlc->orgIOHDACodecDevice_executeVerb)(hdaCodecDevice, nid, verb, param, output, waitForSuccess);
+}
+
+IOReturn AlcEnabler::AppleHDAController_executeCodecCommand(void *controller, void *hdaCodecDevice, uint32_t command, uint32_t *response)
+{
+	auto org = FunctionCast(AppleHDAController_executeCodecCommand, callbackAlc->orgAppleHDAController_executeCodecCommand);
+	IOReturn ret = org(controller, hdaCodecDevice, command, response);
+
+	auto alc = callbackAlc;
+	if (alc->pinMirrorCount == 0 && alc->dacMirrorCount == 0)
+		return ret;
+
+	uint32_t cad = command & 0xF0000000;
+	uint32_t nid = (command >> 20) & 0x7F;
+	uint32_t verb4 = (command >> 16) & 0xF;
+	uint32_t verb12 = (command >> 8) & 0xFFF;
+	uint32_t dummy = 0;
+
+	// DAC mirroring: SET_STREAM_FORMAT (0x2), SET_AMP_GAIN_MUTE (0x3), SET_POWER (0x705), SET_CHANNEL_STREAMID (0x706).
+	if (verb4 == 0x2 || verb4 == 0x3 || verb12 == 0x705 || verb12 == 0x706) {
+		for (size_t i = 0; i < alc->dacMirrorCount; i++) {
+			if (alc->dacMirror[i][0] != nid)
+				continue;
+			uint32_t mirrored = (command & ~(0x7FU << 20)) | (static_cast<uint32_t>(alc->dacMirror[i][1]) << 20);
+			org(controller, hdaCodecDevice, mirrored, &dummy);
+			DBGLOG("alc", "dac mirror 0x%02X -> 0x%02X command 0x%08X", nid, alc->dacMirror[i][1], mirrored);
+		}
+	}
+
+	// Pin mirroring: SET_POWER (0x705), SET_PIN_WIDGET_CONTROL (0x707).
+	if (verb12 == 0x705 || verb12 == 0x707) {
+		uint32_t param = command & 0xFF;
+		for (size_t i = 0; i < alc->pinMirrorCount; i++) {
+			if (alc->pinMirror[i][0] != nid)
+				continue;
+			uint32_t target = static_cast<uint32_t>(alc->pinMirror[i][1]) << 20;
+			if (verb12 == 0x707 && (param & 0x40)) {
+				// Output being enabled: power up, select the connection and unmute (amp out, both channels) first.
+				org(controller, hdaCodecDevice, cad | target | (0x705 << 8), &dummy);
+				org(controller, hdaCodecDevice, cad | target | (0x701 << 8) | alc->pinMirror[i][2], &dummy);
+				org(controller, hdaCodecDevice, cad | target | (0x3 << 16) | 0xB000, &dummy);
+			}
+			org(controller, hdaCodecDevice, cad | target | (verb12 << 8) | param, &dummy);
+			DBGLOG("alc", "pin mirror 0x%02X -> 0x%02X verb 0x%03X param 0x%02X", nid, alc->pinMirror[i][1], verb12, param);
+		}
+	}
+
+	return ret;
+}
+
+bool AlcEnabler::loadMirrors(IORegistryEntry *hdaService) {
+	pinMirrorCount = dacMirrorCount = 0;
+
+	auto pins = OSDynamicCast(OSData, hdaService->getProperty("alc-pin-mirror"));
+	if (pins) {
+		auto bytes = static_cast<const uint8_t *>(pins->getBytesNoCopy());
+		for (size_t off = 0; bytes && off + 3 <= pins->getLength() && pinMirrorCount < MaxMirrors; off += 3) {
+			if (bytes[off] == 0 || bytes[off + 1] == 0 || bytes[off] == bytes[off + 1])
+				continue;
+			lilu_os_memcpy(pinMirror[pinMirrorCount], &bytes[off], 3);
+			DBGLOG("alc", "alc-pin-mirror 0x%02X -> 0x%02X (connection %u)", bytes[off], bytes[off + 1], bytes[off + 2]);
+			pinMirrorCount++;
+		}
+	}
+
+	auto dacs = OSDynamicCast(OSData, hdaService->getProperty("alc-dac-mirror"));
+	if (dacs) {
+		auto bytes = static_cast<const uint8_t *>(dacs->getBytesNoCopy());
+		for (size_t off = 0; bytes && off + 2 <= dacs->getLength() && dacMirrorCount < MaxMirrors; off += 2) {
+			if (bytes[off] == 0 || bytes[off + 1] == 0 || bytes[off] == bytes[off + 1])
+				continue;
+			lilu_os_memcpy(dacMirror[dacMirrorCount], &bytes[off], 2);
+			DBGLOG("alc", "alc-dac-mirror 0x%02X -> 0x%02X", bytes[off], bytes[off + 1]);
+			dacMirrorCount++;
+		}
+	}
+
+	if ((pins && pinMirrorCount == 0) || (dacs && dacMirrorCount == 0))
+		SYSLOG("alc", "alc-pin-mirror/alc-dac-mirror present but contain no valid entries");
+	return pinMirrorCount > 0 || dacMirrorCount > 0;
 }
 
 uint32_t AlcEnabler::getAudioLayout(IOService *hdaDriver) {
@@ -584,6 +667,12 @@ void AlcEnabler::processKext(KernelPatcher &patcher, size_t index, mach_vm_addre
 	if (!(progressState & ProcessingState::PatchHDAController) && kextIndex == KextIdAppleHDAController) {
 		progressState |= ProcessingState::PatchHDAController;
 		KernelPatcher::RouteRequest request("__ZN18AppleHDAController5startEP9IOService", AppleHDAController_start, orgAppleHDAController_start);
+		patcher.routeMultiple(index, &request, 1, address, size);
+	}
+
+	if (hookCodecCommands && !(progressState & ProcessingState::PatchHDACodecCommands) && kextIndex == KextIdAppleHDAController) {
+		progressState |= ProcessingState::PatchHDACodecCommands;
+		KernelPatcher::RouteRequest request(symAppleHDAController_executeCodecCommand, AppleHDAController_executeCodecCommand, orgAppleHDAController_executeCodecCommand);
 		patcher.routeMultiple(index, &request, 1, address, size);
 	}
 	

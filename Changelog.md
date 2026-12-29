@@ -1,5 +1,9 @@
 AppleALC Changelog
 ==================
+#### v1.9.9
+- Added `alc-pin-mirror` and `alc-dac-mirror` properties: mirror pin control/power and DAC stream/format/amp/power verbs from one node to another, for speakers AppleHDA cannot drive in the same path
+- Added ALC285 layout-id 72 for Lenovo ThinkPad X1 Carbon 7th (needs `alc-pin-mirror` <14 17 01> and `alc-dac-mirror` <02 03> for the woofers)
+
 #### v1.9.8
 - Added ALC255/ALC3234 layout-id 89 for Dell OptiPlex 3060 MFF by Lorys89
 - Added ALC298 layout-id 98 for Lenovo Yoga 9 15IMH5 by sunbo
